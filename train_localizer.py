@@ -1,156 +1,113 @@
-# Contenido de train_localizer.py (Localización Multi-Persona - Corregido)
-
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-import os
 
-# Importamos el modelo correcto de Localización Multi-Persona
 from cnn_localizer import MultiPersonLocalizer
 from custom_dataset import PersonDetectionDataset, get_transform, collate_fn
 
-# Configuración del dispositivo
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# --- Constantes para Estabilización ---
-# ¡CRÍTICO! Asumimos un tamaño de imagen original para NORMALIZAR las coordenadas.
-# Si tus imágenes tienen un tamaño fijo conocido (ej. 500x500), usa ese valor.
-IMAGE_SIZE_ORIGINAL = 1000.0
+IMG_SIZE = 128
+GRID = 4
+NUM_CELLS = GRID * GRID
 
-# --- Definición de las funciones de Pérdida ---
-
-# Para la Clasificación (si es persona o no)
-criterion_cls = nn.BCEWithLogitsLoss()
-# Para la Localización (coordenadas: Mean Squared Error)
+LAMBDA_COORD = 5.0
 criterion_reg = nn.MSELoss()
-LAMBDA_COORD = 5.0  # Peso de la pérdida de regresión (puede ser alto, pero ahora con datos normalizados es seguro)
+criterion_cls = nn.BCEWithLogitsLoss()
 
 
 def calculate_total_loss(output, target):
     """
-    Calcula la pérdida combinada (Clasificación + Regresión) para MultiPersonLocalizer.
-    CORRECCIÓN CRÍTICA: Normaliza el Ground Truth (GT) al rango [0, 1].
-    SIMPLIFICACIÓN: Se asume que la PRIMERA predicción es responsable si hay un objeto.
+    output: tensor (80,) → (16,5) [xc, yc, w, h, score_logit]
+    target: lista con un dict; target[0]["boxes"] tiene (N,4) en pixeles 0..128
     """
+    output = output.view(NUM_CELLS, 5)      # (16,5)
+    gt_boxes = target[0]["boxes"].to(device)
 
-    # output: tensor de 15 valores (3 * [x_c, y_c, w, h, score_logit])
+    loss_reg = 0.0
+    loss_cls = 0.0
 
-    # 1. CASO: HAY PERSONA(S)
-    if len(target[0]['boxes']) > 0:
+    obj_mask = torch.zeros(NUM_CELLS, dtype=torch.bool, device=device)
 
-        # -- Pérdida de REGRESIÓN (Solo para la caja responsable: la primera [0:4])
-        pred_box_xywh = output[
-            :4]  # [x_c, y_c, w, h] de la primera predicción (ya normalizados si la red aprendió bien)
+    # Asignar cada GT a una celda (como YOLO v1)
+    for box in gt_boxes:
+        xmin, ymin, xmax, ymax = box
 
-        # 1.1. Obtener la primera caja GT (en píxeles absolutos)
-        target_box_xyxy_pix = target[0]['boxes'][0].to(output.device)  # [xmin, ymin, xmax, ymax]
+        xc = ((xmin + xmax) / 2) / IMG_SIZE   # 0–1
+        yc = ((ymin + ymax) / 2) / IMG_SIZE   # 0–1
+        w  = (xmax - xmin) / IMG_SIZE         # 0–1
+        h  = (ymax - ymin) / IMG_SIZE         # 0–1
 
-        # 1.2. NORMALIZACIÓN CRÍTICA: Convertir de PÍXELES ABSOLUTOS a PROPORCIONES [0, 1]
-        target_box_xyxy_norm = target_box_xyxy_pix / IMAGE_SIZE_ORIGINAL
+        col = int(xc * GRID)
+        row = int(yc * GRID)
+        col = max(0, min(col, GRID - 1))
+        row = max(0, min(row, GRID - 1))
 
-        # 1.3. CONVERSIÓN CRÍTICA: XYXY_norm a XYWH_norm (Centro, Ancho, Alto)
-        xmin_n, ymin_n, xmax_n, ymax_n = target_box_xyxy_norm
-        width_n = xmax_n - xmin_n
-        height_n = ymax_n - ymin_n
-        x_center_n = xmin_n + width_n / 2
-        y_center_n = ymin_n + height_n / 2
+        cell_id = row * GRID + col
 
-        target_box_xywh_norm = torch.stack([x_center_n, y_center_n, width_n, height_n], dim=0)
+        pred_xywh = output[cell_id, :4]
+        pred_logit = output[cell_id, 4]
 
-        # Calcular Pérdida de Regresión (MSE entre la predicción [0,1] y el target [0,1])
-        loss_reg = criterion_reg(pred_box_xywh, target_box_xywh_norm)
+        gt_xywh = torch.tensor([xc, yc, w, h], device=device)
 
-        # -- Pérdida de CLASIFICACIÓN
-        pred_score_logit = output[4].unsqueeze(0)  # Score logit de la primera predicción
-        target_cls = torch.tensor([1.0], device=output.device)  # Target 1.0 (Hay persona)
+        loss_reg += criterion_reg(pred_xywh, gt_xywh)
+        loss_cls += criterion_cls(pred_logit.unsqueeze(0),
+                                  torch.tensor([1.0], device=device))
 
-        loss_cls = criterion_cls(pred_score_logit, target_cls)
+        obj_mask[cell_id] = True
 
-        # 1.4. Pérdida Total (Regresión y Clasificación)
-        total_loss = LAMBDA_COORD * loss_reg + loss_cls
+    # Celdas sin objeto → score debe ir a 0
+    for i in range(NUM_CELLS):
+        if not obj_mask[i]:
+            pred_logit = output[i, 4]
+            loss_cls += criterion_cls(pred_logit.unsqueeze(0),
+                                      torch.tensor([0.0], device=device))
 
-    # 2. CASO: NO HAY PERSONAS (FONDO)
-    else:
-        # La pérdida de regresión es CERO
-        # (Aunque el modelo sigue prediciendo coordenadas, no hay pérdida para ellas)
-
-        # -- Pérdida de CLASIFICACIÓN para los 3 scores
-        # Índices de los 3 scores logits en el vector de 15 salidas: [4, 9, 14]
-        all_scores_logits = output[[4, 9, 14]]
-
-        # Todos los targets son 0.0 (No Person)
-        target_cls_all = torch.zeros_like(all_scores_logits)
-
-        loss_cls = criterion_cls(all_scores_logits, target_cls_all)
-
-        # 2.1. Pérdida Total (Solo Clasificación)
-        total_loss = loss_cls
-
+    total_loss = LAMBDA_COORD * loss_reg + loss_cls
     return total_loss
 
 
-# -----------------------------------------------------------
-# 1. PREPARACIÓN Y CARGA DE DATOS (Mismos datos)
-# -----------------------------------------------------------
-def get_data_loaders(batch_size=1):  # Usamos Batch Size 1 para la simplificación de pérdida
-    transform_train = get_transform(train=True)
-
-    dataset_train = PersonDetectionDataset(root_dir='dataset', subset='train', transforms=transform_train)
-
-    data_loader_train = DataLoader(
-        dataset_train,
-        batch_size=batch_size,  # Se fuerza a 1
-        shuffle=True,
-        num_workers=os.cpu_count() // 2,
-        collate_fn=collate_fn
-    )
-
-    return data_loader_train, dataset_train
+def get_loader():
+    transform = get_transform(train=True)
+    dataset = PersonDetectionDataset("dataset", "train", transform)
+    loader = DataLoader(dataset,
+                        batch_size=1,
+                        shuffle=True,
+                        num_workers=0,
+                        collate_fn=collate_fn)
+    return loader
 
 
-# -----------------------------------------------------------
-# 2. CICLO PRINCIPAL DE ENTRENAMIENTO
-# -----------------------------------------------------------
 def train_model():
-    data_loader_train, _ = get_data_loaders(batch_size=1)
-
+    loader = get_loader()
     model = MultiPersonLocalizer().to(device)
     optimizer = optim.Adam(model.parameters(), lr=0.001)
 
-    num_epochs = 10
+    EPOCHS = 10
 
-    for epoch in range(num_epochs):
+    for epoch in range(EPOCHS):
         model.train()
-        total_loss = 0
-        num_batches = 0
+        total = 0.0
+        count = 0
 
-        for i, (images, targets) in enumerate(data_loader_train):
-            # images[0] es el tensor de la imagen
-            images_tensor = images[0].to(device)
+        for images, targets in loader:
+            img = images[0].to(device)           # (3,128,128)
+            output = model(img.unsqueeze(0)).squeeze(0)
 
-            optimizer.zero_grad()
-
-            # El forward pass devuelve 15 valores [3 * (x,y,w,h,score)]
-            output = model(images_tensor.unsqueeze(0)).squeeze(0)
-
-            # Calcular la pérdida TOTAL (Regresión + Clasificación)
             loss = calculate_total_loss(output, targets)
 
+            optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
-            num_batches += 1
 
-            if i % 10 == 0:
-                print(f'Epoch: {epoch + 1} | Iteration: {i} | Loss: {loss.item():.4f}')
+            total += loss.item()
+            count += 1
 
-        avg_loss = total_loss / num_batches
-        print(f"--- Época {epoch + 1} Finalizada. Pérdida promedio: {avg_loss:.4f} ---")
+        print(f"Epoch {epoch+1}/{EPOCHS} - Loss: {total / max(count,1):.4f}")
 
-    # 3. Guardar el modelo entrenado
-    torch.save(model.state_dict(), 'multi_person_localizer.pth')
-    print("Modelo Multi-Persona guardado como 'multi_person_localizer.pth'")
+    torch.save(model.state_dict(), "multi_person_localizer.pth")
+    print("Modelo guardado como multi_person_localizer.pth")
 
 
 if __name__ == "__main__":
